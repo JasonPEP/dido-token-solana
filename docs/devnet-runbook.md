@@ -6,56 +6,64 @@ Use this procedure for a separately authorized Solana Devnet rehearsal. Preparin
 
 | Field | Expected value |
 | --- | --- |
-| Cluster | Devnet, genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1` |
+| Cluster | Devnet, genesis hash `EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG` |
 | Token program | Classic SPL Token, `TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA` |
 | Supply | 100,000,000 DIDO × 1,000,000 base units per DIDO = `100000000000000` base units |
 | Recipient | One designated project wallet's canonical associated token account (ATA) for this mint and program |
 | Final authorities | Mint authority absent after revocation. Freeze authority absent from initialization onward. |
 
-Pin the implementation commit, client versions, Devnet RPC URL, mint public key, fee payer, initial mint authority, project wallet and derived ATA in the release record. Generate or select the intended mint key once. Use a single operator for submissions and resume from this record after an interruption. Use the mint address as the token identifier.
+## Environment and signers
 
-| Role | Required access |
+Use the reviewed Rust CLI at commit `3b724fc` with its Cargo.lock. Before signing, record the full implementation SHA, client versions, mint and project wallet public keys, derived ATA, Metaplex metadata PDA and approved metadata URI. The URI must contain 1–200 bytes without whitespace or control characters.
+
+| Role | Access and responsibility |
 | --- | --- |
-| Fee payer | Devnet-only signer holding enough Devnet SOL for fees and account rent. Signs each transaction it funds. |
-| Mint account signer | Signs creation of the designated mint account. Its address identifies the mint throughout the run. |
-| Initial mint authority | Signs issuance and irreversible revocation. Confirm signer availability before initialization. |
-| Project wallet | Owns the recipient ATA. Verify the wallet address with its custodian. Receipt needs only its public key. |
+| Dedicated Devnet payer | Funds fees and rent and holds the initial mint authority. Give one operator exclusive signing control from preflight through final verification. Suspend other processes or signers with payer access during this window. |
+| Mint account signer | Use a fresh mint keypair distinct from the payer and project wallet. It co-signs issuance. Retain the same keypair for retries. |
+| Project wallet | Owns the ATA and receives metadata update authority. Only its public key is needed. Its custodian must hold the balance, ATA controls and metadata unchanged through revocation and the final evidence snapshot. Suspend transfers, burns, delegations and metadata edits during this window. |
 | Verifier | Reads finalized Devnet transactions and accounts using public addresses. |
 
-Keep keypairs and recovery material in the signer's existing secure store. Record public keys only. Pin the RPC endpoint explicitly on each client invocation and check cluster identity before any signing. For the public Devnet endpoint the read-only identity check is:
+The CLI checks the finalized state before signing revocation. A concurrent payer or wallet operation could change that state between the check and revocation. Establish exclusive payer control and the project custodian’s hold before starting. Keep keypair files in protected local storage outside source control. Record only public keys in release evidence.
+
+## Devnet invocation
+
+From the implementation checkout, verify that the following read-only command returns the full Devnet hash in the table above. The CLI pins the same endpoint and checks its genesis before signing each transaction.
 
 ```sh
 solana genesis-hash --url https://api.devnet.solana.com
 ```
 
-Stop if the hash differs from the release inputs. Derive the ATA using the project wallet, mint and classic Token program. Compare that address with the planned recipient. Check fee-payer balance, planned instructions, signer public keys and existing mint/ATA state before submission.
+Confirm the payer has sufficient Devnet SOL for fees and rent. Set the two keypair path variables to the protected files, `DIDO_MINT` to the mint keypair’s public key, `PROJECT_WALLET` to the custodian-confirmed address, and `METADATA_URI` to the approved URI. The following command submits transactions during an authorized rehearsal. Capture stdout and stderr, including each pre-submission signature.
 
-## Execution and checkpoints
+```sh
+cargo run --locked -- --network devnet \
+  --payer-keypair "${PAYER_KEYPAIR:?}" --mint-keypair "${MINT_KEYPAIR:?}" \
+  --mint "${DIDO_MINT:?}" --project-wallet "${PROJECT_WALLET:?}" \
+  --metadata-uri "${METADATA_URI:?}"
+```
 
-For each transaction, capture its signature and recent blockhash validity limit locally before broadcasting. Record the operation and expected accounts beside it. Read back at finalized commitment after each checkpoint. If an implementation combines steps atomically, reconcile all included instructions under the same signature.
+1. **Atomic issuance.** The CLI reads the mint, ATA and metadata account together at finalized commitment. If all three are absent, the payer and mint signer sign one transaction. It creates the fresh mint account, initializes six decimals with the payer as mint authority and no freeze authority, creates the project ATA idempotently, mints `100000000000000` base units to it, and creates mutable Metaplex metadata. All five instructions succeed or fail together. The required fresh mint account prevents duplicate issuance for the same mint.
+2. **Irreversible revocation.** Once the CLI verifies the complete issued state with the payer still holding mint authority, the payer alone signs a second transaction setting the mint’s MintTokens authority to None. The CLI proceeds automatically and rereads all three finalized accounts before reporting success.
 
-1. **Initialize the mint.** Create and initialize the pinned mint atomically with six decimals, the recorded initial mint authority and no freeze authority. Verify the account's program owner, initialized status, supply zero, decimals and both authorities. For a resumed run, reconcile prior signatures before interpreting an existing mint.
-2. **Prepare the recipient.** Create the canonical ATA idempotently or verify the existing account. Check its program owner, parsed mint, parsed token owner (the project wallet), initialized/unfrozen state and zero opening balance before first issuance.
-3. **Issue once.** Check zero supply and zero recipient balance immediately before issuance. The checked mint instruction takes integer amount `100000000000000` and decimals `6`. A client taking whole-token display units takes `100000000`. Inspect the built instruction, especially amount and destination, before signing. Require finalized success and an exact match between total supply and the recipient balance.
-4. **Revoke mint authority.** Confirm the mint and ATA from step 3 and freeze authority absence. Set the mint's MintTokens authority to None. Once finalized this cannot be undone for this mint. Verify both authority fields are null and recheck the balances before sign-off.
+## Reconcile a timeout or restart
 
-## Interrupted or ambiguous submissions
+Preserve every printed signature. Query `getSignatureStatuses` with history search enabled, then use `getTransaction` at finalized commitment to record each finalized slot, instructions and `meta.err`. A missing signature or timeout leaves the outcome unknown. Once RPC access is reliable, rerun the same CLI command with the same network, keypairs, mint, wallet and URI. The CLI reconciles a single finalized snapshot of the three accounts on every start.
 
-Look up every recorded signature with `getSignatureStatuses` and history search enabled. For finalized signatures inspect `getTransaction`, including `meta.err`, instructions, program IDs and affected addresses. Inspect finalized mint and ATA state together with `getMultipleAccounts` using parsed data and a context slot at least as recent as the transaction. Compare raw integer strings.
-
-| Observation | Operator action |
+| Finalized state | CLI action |
 | --- | --- |
-| Finalized success and expected state | Record signature, slot and state, then continue at the next incomplete checkpoint. |
-| Pending, RPC timeout or unknown signature status | Pause. While the blockhash is valid, any rebroadcast must use the identical signed transaction. Never rebuild issuance while the original can land. |
-| Finalized error | Record the error and recheck accounts. Correct the cause and retry only an incomplete step whose preconditions still hold. |
-| Signature absent after expiry | Check finalized block height against the saved last valid block height, consult a history-capable Devnet RPC and reconcile account histories and state. Rebuild only after establishing the original did not apply and the step's preconditions still hold. |
-| Supply already at target | Skip issuance. Reconcile the successful transaction and recipient balance before revoking or signing off. |
-| Partial, excess or conflicting state, missing evidence, or unexpected authority | Stop and retain the record for investigation. Do not top up, burn, change recipient, or create a replacement mint during recovery. |
+| All three accounts absent | Attempt the full atomic issuance using the same pinned mint. |
+| All issued-state checks pass, mint authority equals payer | Submit revocation only. |
+| All checks pass, mint authority absent | Report verified completion without a submission. |
+| Partial accounts, unexpected authority, balance or metadata mismatch | Stop. Preserve the signatures and inspect the discrepancy before proceeding. Never mint a top-up or substitute a fresh mint to recover this run. |
+
+After the custodian releases the hold, transfers or metadata updates may cause a later rerun to fail its current-state checks. Preserve the sign-off snapshot for historical verification.
 
 ## Evidence and release checklist
 
-- [ ] Record run ID, UTC time, implementation SHA, tool versions, sanitized endpoint, observed genesis hash and all role addresses.
-- [ ] Record each attempted operation, signature, validity limit, finalized slot, transaction result and any retry decision. Retain sanitized transaction and account responses alongside the release record outside source control.
-- [ ] Verify the successful mint instruction credited the pinned ATA and the revocation targeted the same mint. Verify that initialization omitted freeze authority.
-- [ ] Capture one finalized account snapshot after revocation. Check program ID, mint address, decimals `6`, raw supply `100000000000000`, null mint and freeze authorities, ATA address, parsed owner and mint, and raw ATA balance `100000000000000`.
-- [ ] Confirm the sole project wallet holds the full supply at the recorded slot. Have the verifier record the slot, result and unresolved discrepancies. Mark the rehearsal complete only when every checkpoint reconciles.
+- [ ] Record run ID, UTC time, implementation SHA, tool versions, endpoint, observed genesis, role addresses, metadata URI, ATA and metadata PDA.
+- [ ] Record payer exclusivity and project custodian hold. Retain sanitized CLI output, every attempted signature, finalized transaction results, slots and retry decisions outside source control.
+- [ ] Decode the successful transactions. Verify the pinned mint, payer and mint signatures on issuance, the checked amount and ATA, absence of freeze authority at initialization, and payer-signed revocation on the same mint.
+- [ ] Use one finalized `getMultipleAccounts` snapshot of the mint, ATA and metadata at or after the revocation slot. Record its context slot. Verify classic SPL ownership of both token accounts, mint decimals `6`, raw supply `100000000000000`, and null mint and freeze authorities.
+- [ ] Verify the canonical ATA is initialized, unfrozen and non-native, belongs to the project wallet, names the correct mint, holds the full raw supply, and has no delegate, delegated amount or separate close authority.
+- [ ] Decode the canonical metadata PDA. Verify Metaplex program ownership, MetadataV1, the mint, project wallet as update authority, mutable fungible metadata, name `DIDO-TOKEN`, symbol `DIDO`, approved URI and zero seller fee basis points.
+- [ ] Have the verifier record the result and any discrepancy. Release the custodian hold and sign off only after all checks reconcile.
